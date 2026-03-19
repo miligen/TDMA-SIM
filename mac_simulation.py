@@ -2,6 +2,8 @@ import numpy as np
 import math
 import random
 import matplotlib.pyplot as plt
+import os
+import json
 
 
 # ==========================================
@@ -112,7 +114,6 @@ class Node:
         self.my_confirmed_rx_slots = []
         self.pending_my_requests = set()
 
-        # 【修改 1】：新增变量用于记录“控制信令静默机制”的触发条件
         self.ctrl_msg_count = 0
         self.just_released_slots = False
 
@@ -170,12 +171,10 @@ class Node:
         confirms_to_send = []
         requests_to_send = []
 
-        # 异常释放
         for slot in list(self.pending_my_requests):
             if slot not in self.my_confirmed_tx_slots:
                 self.S_T[self.id, slot] = 0
-                self.just_released_slots = True  # 【修改 2】：状态改变，需要广播
-                if self.debug: print(f"    [节点 {self.id}] 预约时隙 {slot} 失败，异常释放 S_T")
+                self.just_released_slots = True
         self.pending_my_requests.clear()
 
         # 1. 响应请求 (接收端约束 3-6)
@@ -195,8 +194,6 @@ class Node:
                 self.S_R[self.id, slot] = 1
                 self.my_confirmed_rx_slots.append(slot)
                 confirms_to_send.append((winner, slot))
-            else:
-                pass
         self.pending_requests.clear()
 
         # 2. 计算需求
@@ -228,17 +225,16 @@ class Node:
                         self.pending_my_requests.add(slot)
                         req_count += 1
 
-        # ====== 【修改 3：控制信令发送判定逻辑 (静默机制)】 ======
+        # ====== 控制信令发送判定逻辑 (静默机制) ======
         need_to_broadcast = False
         if len(requests_to_send) > 0 or len(confirms_to_send) > 0:
             need_to_broadcast = True
         if self.just_released_slots:
             need_to_broadcast = True
-            self.just_released_slots = False  # 重置标志位
+            self.just_released_slots = False
 
         if need_to_broadcast:
-            self.ctrl_msg_count += 1  # 只有真正发送了控制报文，才统计开销
-
+            self.ctrl_msg_count += 1
             my_theta = {
                 'S_T': np.copy(self.S_T[self.id, :]),
                 'S_R': np.copy(self.S_R[self.id, :]),
@@ -246,19 +242,19 @@ class Node:
             }
             return ControlMessage(self.id, my_theta, requests_to_send, confirms_to_send)
         else:
-            return None  # 状态无变化，保持静默
+            return None
 
     def release_slot(self, slot, is_tx):
         if is_tx:
             self.S_T[self.id, slot] = 0
             if slot in self.my_confirmed_tx_slots:
                 self.my_confirmed_tx_slots.remove(slot)
-                self.just_released_slots = True  # 【修改 4】：释放了时隙，下个控制周期需要广播
+                self.just_released_slots = True
         else:
             self.S_R[self.id, slot] = 0
             if slot in self.my_confirmed_rx_slots:
                 self.my_confirmed_rx_slots.remove(slot)
-                self.just_released_slots = True  # 【修改 4】
+                self.just_released_slots = True
 
 
 # ==========================================
@@ -277,14 +273,11 @@ class Simulator:
 
         self.global_success_slots = 0
         self.total_reused_slots = 0
-
-        # 【修改 5】：记录每个时区成功传输的次数，用于绘制收敛性图表
         self.history_success_slots = []
 
     def run(self):
         N_Res = self.num_nodes
         for zone in range(self.num_zones):
-
             for node in self.nodes:
                 node.generate_traffic(zone, self.pkts_per_zone)
 
@@ -292,7 +285,6 @@ class Simulator:
                 active_node = self.nodes[k]
                 ctrl_msg = active_node.process_and_broadcast()
 
-                # 【修改 6】：只有控制信令不为空时才广播（静默机制支持）
                 if ctrl_msg is not None:
                     for neighbor_id in self.network.neighbors_1hop[k]:
                         self.nodes[neighbor_id].receive_ctrl_msg(ctrl_msg)
@@ -318,7 +310,6 @@ class Simulator:
                         sender_node.release_slot(slot, is_tx=True)
                         self.nodes[receiver_id].release_slot(slot, is_tx=False)
 
-            # 记录当前时区的总成功次数，作为收敛性数据
             self.history_success_slots.append(zone_success)
 
     def get_metrics(self):
@@ -328,34 +319,35 @@ class Simulator:
         return {
             'utilization': utilization,
             'control_overhead': total_ctrl_overhead,
-            'reused_slots': self.total_reused_slots
+            'reused_slots': self.total_reused_slots,
+            'history_success_slots': self.history_success_slots
         }
 
 
 # ==========================================
-# 实验模块 (自动画图)
+# 实验模块与本地存储 (自动出图与存元数据)
 # ==========================================
+RESULTS_DIR = "simulation_results"
+
+
 def run_use_case_1():
     print("\n--- 正在运行 Use Case 1: 单跳网络扩展性及收敛性测试 ---")
-    nodes_list = [20, 30, 40, 50]
+    nodes_list = [10, 20, 30, 40, 50]
     utilizations = []
+    convergence_data = {}
 
-    # 画板设定为 1行2列，分别画收敛图和利用率图
     plt.figure(figsize=(12, 5))
-
-    # 子图1：收敛性曲线 (Time vs Allocated Slots)
     plt.subplot(1, 2, 1)
 
     for n in nodes_list:
-        # 为了更好地观察收敛平稳期，将 num_zones 增加到 40
         sim = Simulator(num_nodes=n, topo_type='single_hop', N_Data=50, num_zones=40, pkts_per_zone=100)
         sim.run()
         metrics = sim.get_metrics()
         utilizations.append(metrics['utilization'])
+        convergence_data[str(n)] = metrics['history_success_slots']
         print(f"节点数: {n}, 时隙利用率: {metrics['utilization']:.2f}%")
 
-        # 绘制该节点数下的收敛曲线
-        plt.plot(range(sim.num_zones), sim.history_success_slots, label=f'{n} nodes')
+        plt.plot(range(sim.num_zones), metrics['history_success_slots'], label=f'{n} nodes')
 
     plt.title("UC1: Convergence Time (Single-Hop)")
     plt.xlabel("Time (Zones)")
@@ -363,7 +355,6 @@ def run_use_case_1():
     plt.grid(True)
     plt.legend()
 
-    # 子图2：时隙利用率 (Nodes vs Utilization)
     plt.subplot(1, 2, 2)
     plt.plot(nodes_list, utilizations, marker='o', color='b', label='Throughput Utilization')
     plt.title("UC1: Scalability in Single-Hop")
@@ -373,15 +364,18 @@ def run_use_case_1():
     plt.legend()
 
     plt.tight_layout()
+    plt.savefig(f"{RESULTS_DIR}/uc1_convergence_and_scalability.png", dpi=300)
+
+    return {"nodes_list": nodes_list, "utilizations": utilizations, "convergence": convergence_data}
 
 
 def run_use_case_3():
     print("\n--- 正在运行 Use Case 3: 多跳网络扩展性及控制开销测试 ---")
-    nodes_list = [50, 100, 150, 200, 250]
+    nodes_list = [100, 200, 300, 400, 500]
     overheads = []
 
     for n in nodes_list:
-        # 轻载模型，每时区发少量包，用于测试真实的按需交互开销
+        print(f"  [提示] 正在仿真 {n} 个节点的多跳网络，计算量较大，请耐心等待...")
         sim = Simulator(num_nodes=n, topo_type='multi_hop', N_Data=50, num_zones=20, pkts_per_zone=2)
         sim.run()
         metrics = sim.get_metrics()
@@ -396,12 +390,18 @@ def run_use_case_3():
     plt.grid(True)
     plt.legend()
     plt.tight_layout()
+    plt.savefig(f"{RESULTS_DIR}/uc3_control_overhead.png", dpi=300)
+
+    return {"nodes_list": nodes_list, "control_overhead": overheads}
 
 
 def run_use_case_4():
     print("\n--- 正在运行 Use Case 4: 暴露节点空间复用极限测试 ---")
-    nodes_list = [4, 12, 20, 28, 36]
+    # 完全对齐 Table 5 的测试规模
+    nodes_list = [4, 12, 20, 28, 36, 44, 52, 60, 68, 76, 84, 92, 100, 108, 116]
     reused_percentages = []
+    raw_reused_counts = []
+    raw_success_counts = []
 
     for n in nodes_list:
         sim = Simulator(num_nodes=n, topo_type='linear_4group', N_Data=40, num_zones=20, pkts_per_zone=100, R_tx=25,
@@ -414,23 +414,52 @@ def run_use_case_4():
         optimal_percentage = (actual_reused / total_success) * 100 if total_success > 0 else 0
 
         reused_percentages.append(optimal_percentage)
+        raw_reused_counts.append(actual_reused)
+        raw_success_counts.append(total_success)
         print(
             f"节点数: {n}, 实际并发复用传输次数: {actual_reused}, 成功传输总数: {total_success}, 复用占比: {optimal_percentage:.2f}%")
 
-    plt.figure(figsize=(6, 4))
+    plt.figure(figsize=(8, 4))
     plt.plot(nodes_list, reused_percentages, marker='^', color='r', label='Reused Slots %')
     plt.title("UC4: Exposed Node Spatial Reuse")
     plt.xlabel("Number of Nodes")
     plt.ylabel("Optimal Reuse Percentage (%)")
     plt.ylim(80, 105)
+    plt.xticks(nodes_list)  # 让横坐标刻度与节点数完全对应
     plt.grid(True)
     plt.legend()
     plt.tight_layout()
+    plt.savefig(f"{RESULTS_DIR}/uc4_spatial_reuse.png", dpi=300)
+
+    return {
+        "nodes_list": nodes_list,
+        "reused_percentages": reused_percentages,
+        "raw_reused_counts": raw_reused_counts,
+        "raw_success_counts": raw_success_counts
+    }
 
 
 if __name__ == "__main__":
-    run_use_case_1()
-    run_use_case_3()
-    run_use_case_4()
+    # 创建存放结果的文件夹
+    if not os.path.exists(RESULTS_DIR):
+        os.makedirs(RESULTS_DIR)
 
+    # 运行所有实验并收集元数据
+    metadata = {}
+
+    metadata["UC1"] = run_use_case_1()
+    metadata["UC3"] = run_use_case_3()
+    metadata["UC4"] = run_use_case_4()
+
+    # 将元数据保存到 JSON 文件
+    metadata_path = os.path.join(RESULTS_DIR, "experiment_metadata.json")
+    with open(metadata_path, 'w', encoding='utf-8') as f:
+        json.dump(metadata, f, indent=4, ensure_ascii=False)
+
+    print(f"\n=======================================================")
+    print(f"所有实验运行完毕！")
+    print(f"3 张高清折线图和原始数据 (.json) 已保存在当前目录的 '{RESULTS_DIR}' 文件夹中。")
+    print(f"=======================================================")
+
+    # 集中展示所有绘图
     plt.show()
