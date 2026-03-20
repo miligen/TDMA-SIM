@@ -81,7 +81,6 @@ class Network:
         receivers = np.array([tx[1] for tx in active_tx_list], dtype=int)
 
         # 提取当前时隙所有发送方到所有接收方的距离子矩阵
-        # 矩阵维度: (len(senders), len(receivers))
         D = self.dist_matrix[np.ix_(senders, receivers)]
 
         # 将自身发送给自己接收的距离设为无穷大，避免误判为碰撞
@@ -145,7 +144,6 @@ class Node:
         self.S_R[src, :] = msg.state_theta['S_R']
         self.S_NT[src, :] = msg.state_theta['S_NT']
 
-        # 【速度优化】利用 np.any 向量化更新 S_NT
         neighbors = self.network.neighbors_1hop[self.id]
         if neighbors:
             self.S_NT[self.id, :] = np.any(self.S_T[neighbors, :] == 1, axis=0).astype(int)
@@ -192,7 +190,6 @@ class Node:
         # 2. 计算需求 N_dem 与 动态上限 N_max
         N_dem = math.ceil(len(self.queue) / self.L_slot)
 
-        # 【速度优化】利用向量化快速统计活跃的二跳邻居
         hop2 = self.network.neighbors_2hop[self.id]
         if hop2:
             active_T = np.any(self.S_T[hop2, :], axis=1)
@@ -201,10 +198,8 @@ class Node:
         else:
             active_count = 0
 
-        # 动态计算理论上限
         N_max_dynamic = max(1, self.N_Data // (active_count + 1))
 
-        # 仅在首次预约时应用硬兜底限制，后续释放带宽潜力
         if self.is_first_reservation:
             N_max = min(N_max_dynamic, self.HARD_CAP_LIMIT)
         else:
@@ -214,11 +209,9 @@ class Node:
         current_held = len(self.my_confirmed_tx_slots)
         N_req = max(0, target_hold_limit - current_held)
 
-        # 3. 发起新的申请 (向量化判别式校验与优先复用策略)
+        # 3. 发起新的申请
         req_count = 0
         if self.target_dst is not None and N_req > 0:
-
-            # 【速度优化核心】矩阵级同时校验 256 个时隙的发送端约束 (公式 3-7)
             neighbors_i_ex_dst = [m for m in self.network.neighbors_1hop[self.id] if m != self.target_dst]
             if neighbors_i_ex_dst:
                 sum_neighbors_rx = np.sum(self.S_R[neighbors_i_ex_dst, :], axis=0)
@@ -229,16 +222,13 @@ class Node:
             S_NT_j = self.S_NT[self.target_dst, :]
             B_j_T = np.maximum(self.S_T[self.target_dst, :], self.S_R[self.target_dst, :])
 
-            # 公式 3-7 的冲突掩码
             conflict_mask = (sum_neighbors_rx + B_i_T + S_NT_j + B_j_T) > 0
 
-            # 将自己已确认的 Tx 时隙也设为无效候选
             my_tx_slots = list(self.my_confirmed_tx_slots.keys())
             conflict_mask[my_tx_slots] = True
 
             valid_slots = np.where(~conflict_mask)[0]
 
-            # 【速度优化】计算复用指示函数 U(tau) (公式 3-8)
             neighbors_i = self.network.neighbors_1hop[self.id]
             if neighbors_i:
                 U_tau_all = np.sum(self.S_T[neighbors_i, :], axis=0)
@@ -264,7 +254,6 @@ class Node:
                 self.pending_my_requests.add(slot)
                 req_count += 1
 
-            # 只要成功发起了预约，解除冷启动枷锁
             if req_count > 0:
                 self.is_first_reservation = False
 
@@ -336,7 +325,6 @@ class Simulator:
                         target_dst = node.my_confirmed_tx_slots[slot]
                         active_tx_list.append((node.id, target_dst))
 
-                # 提速后的极速物理碰撞检测
                 success_tx = self.network.check_physical_collision(active_tx_list)
 
                 if success_tx:
@@ -433,12 +421,14 @@ def experiment_scalability(base_dir):
 
     # 绘制与保存图表
     plt.figure(figsize=(14, 5))
-    colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd']
+
+    # 学术界无障碍阅读推荐：Okabe-Ito 高区分度色板 (色盲友好)
+    cb_colors = ['#0072B2', '#E69F00', '#009E73', '#CC79A7', '#D55E00']
 
     plt.subplot(1, 2, 1)
     for idx, n in enumerate(nodes_list):
-        plt.plot(range(TOTAL_ZONES), history_allocations[n], label=f'{n} 节点', color=colors[idx], linewidth=2)
-    plt.title("时隙分配随时间变化 (验证空间复用)")
+        plt.plot(range(TOTAL_ZONES), history_allocations[n], label=f'{n} 节点', color=cb_colors[idx], linewidth=2)
+    plt.title("随机网络拓扑下不同节点数量时隙复用率图")
     plt.xlabel("时间 (时区)")
     plt.ylabel("全网成功分配的 Tx 时隙总数")
     plt.grid(True)
@@ -449,8 +439,16 @@ def experiment_scalability(base_dir):
     plt.title("控制协议开销 (验证扩展性)")
     plt.xlabel("节点数量 (个)")
     plt.ylabel("单节点平均控制信令总数")
-    plt.ylim(0, max(overheads_per_node) * 1.5)
+
+    # 动态 Y 轴范围并添加精确数值标注
+    y_max = max(overheads_per_node)
+    plt.ylim(0, y_max * 1.3)
     plt.grid(True)
+
+    for i, txt in enumerate(overheads_per_node):
+        # 将数值精准标注在数据点上方
+        plt.text(nodes_list[i], txt + y_max * 0.05, f"{txt:.2f}",
+                 ha='center', va='bottom', color='#d62728', fontweight='bold')
 
     plt.tight_layout()
     chart_path = os.path.join(base_dir, "EXP1_scalability_performance.png")
@@ -511,35 +509,35 @@ def experiment_density(base_dir):
             f"    [完成] 稳态并发数: {steady_slots:.1f}, 单节点开销: {metrics['avg_ctrl_overhead_per_node']:.2f}, 平均时延: {metrics['avg_delay']:.2f} 时区")
 
     plt.figure(figsize=(14, 5))
-    colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd']
+
+    # 采用高区分度色盲友好色板
+    cb_colors = ['#0072B2', '#E69F00', '#009E73', '#CC79A7', '#D55E00']
 
     plt.subplot(1, 2, 1)
     for idx, d in enumerate(DENSITY_LIST):
-        plt.plot(range(TOTAL_ZONES), history_allocations[d], label=f'密度={d}', color=colors[idx], linewidth=2)
-    plt.title(f"不同密度下的空间复用 (N={N_NODES})")
+        plt.plot(range(TOTAL_ZONES), history_allocations[d], label=f'密度={d}', color=cb_colors[idx], linewidth=2)
+    plt.title(f"不邻居节点数量下的时隙复用率图 (N={N_NODES})")
     plt.xlabel("时间 (时区)")
     plt.ylabel("全网成功并发时隙数")
     plt.grid(True)
     plt.legend(loc='lower right')
 
     plt.subplot(1, 2, 2)
-    ax1 = plt.gca()
-    line1 = ax1.plot(DENSITY_LIST, steady_throughputs, marker='o', color='#1f77b4', linewidth=2, label='稳态吞吐量')
-    ax1.set_xlabel("网络密度 (平均邻居数)")
-    ax1.set_ylabel("稳态并发吞吐量", color='#1f77b4')
-    ax1.tick_params(axis='y', labelcolor='#1f77b4')
-    ax1.grid(True)
+    # 取消双Y轴，仅保留控制开销展示
+    plt.plot(DENSITY_LIST, overheads_per_node, marker='s', color='#d62728', linewidth=2)
+    plt.title("网络密度演化对控制开销的影响")
+    plt.xlabel("网络密度 (平均邻居数)")
+    plt.ylabel("单节点平均控制信令总数")
 
-    ax2 = ax1.twinx()
-    line2 = ax2.plot(DENSITY_LIST, overheads_per_node, marker='s', color='#d62728', linewidth=2, label='单节点平均开销')
-    ax2.set_ylabel("单节点平均控制开销", color='#d62728')
-    ax2.tick_params(axis='y', labelcolor='#d62728')
-    ax2.set_ylim(0, max(overheads_per_node) * 1.5)
+    # 动态 Y 轴范围并添加精确数值标注
+    y_max = max(overheads_per_node)
+    plt.ylim(0, y_max * 1.3)
+    plt.grid(True)
 
-    lines = line1 + line2
-    labels = [l.get_label() for l in lines]
-    ax1.legend(lines, labels, loc='upper center')
-    plt.title("密度演化带来的 Trade-off (性能制衡)")
+    for i, txt in enumerate(overheads_per_node):
+        # 标注具体数值，突出其开销极小的波动性
+        plt.text(DENSITY_LIST[i], txt + y_max * 0.05, f"{txt:.2f}",
+                 ha='center', va='bottom', color='#d62728', fontweight='bold')
 
     plt.tight_layout()
     chart_path = os.path.join(base_dir, "EXP2_density_impact.png")
