@@ -113,6 +113,7 @@ class Node:
 
         self.ctrl_msg_count = 0
         self.just_released_slots = False
+        self.is_first_reservation = True  # 新增：标识是否为首次发起预约
 
         # 兜底最大预约上限 (避免冷启动霸占)
         self.HARD_CAP_LIMIT = 16
@@ -192,9 +193,14 @@ class Node:
             if np.any(self.S_T[m, :]) or np.any(self.S_R[m, :]):
                 active_2hop_neighbors.add(m)
 
-        # 动态计算上限 (公式 3-3)，并结合 HARD_CAP_LIMIT 进行硬兜底
+        # 动态计算上限 (公式 3-3)
         N_max_dynamic = max(1, self.N_Data // (len(active_2hop_neighbors) + 1))
-        N_max = min(N_max_dynamic, self.HARD_CAP_LIMIT)
+
+        # 新增逻辑：仅在首次预约时应用 HARD_CAP_LIMIT 进行硬兜底
+        if self.is_first_reservation:
+            N_max = min(N_max_dynamic, self.HARD_CAP_LIMIT)
+        else:
+            N_max = N_max_dynamic  # 后续完全交由理论公式动态调节
 
         target_hold_limit = min(N_dem, N_max)
         current_held = len(self.my_confirmed_tx_slots)
@@ -237,6 +243,10 @@ class Node:
                 requests_to_send.append((self.target_dst, slot))
                 self.pending_my_requests.add(slot)
                 req_count += 1
+
+            # 只要成功发起了预约请求，就解除首次预约的硬性约束限制
+            if req_count > 0:
+                self.is_first_reservation = False
 
         # ====== 控制信令发送判定逻辑 (静默机制) ======
         need_to_broadcast = False
