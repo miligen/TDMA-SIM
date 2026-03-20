@@ -1,4 +1,6 @@
-# 密度压测与 DSTO 对比实验：节点数固定，密度变（动态缩小面积），对比本文协议与 DSTO 协议。
+# 密度压测与协议交锋：本文协议 vs DSTO vs CSMA/CA (同拓扑沙盒)
+# 修正指标：全网时隙利用率 (按公式 3-1 计算)
+# 优化可视化：将密集演化图拆分为按密度的多子图布局
 import numpy as np
 import math
 import random
@@ -84,7 +86,7 @@ class Network:
 
 
 # ==========================================
-# 模块 3: MAC层节点 (支持 Proposed 与 DSTO 双模式)
+# 模块 3: MAC层节点
 # ==========================================
 class Node:
     def __init__(self, node_id, network, N_Data, L_slot, protocol='Proposed', debug=False):
@@ -128,6 +130,7 @@ class Node:
             self.queue.extend([Packet(random.randint(1, 100000), current_time) for _ in range(pkts_per_zone)])
 
     def receive_ctrl_msg(self, msg):
+        if self.protocol == 'CSMA/CA': return
         src = msg.src_id
         self.S_T[src, :] = msg.state_theta['S_T']
         self.S_R[src, :] = msg.state_theta['S_R']
@@ -148,6 +151,8 @@ class Node:
                 self.my_confirmed_tx_slots[slot] = msg.src_id
 
     def process_and_broadcast(self):
+        if self.protocol == 'CSMA/CA': return None
+
         confirms_to_send = []
         requests_to_send = []
 
@@ -157,7 +162,6 @@ class Node:
                 self.just_released_slots = True
         self.pending_my_requests.clear()
 
-        # 1. 响应请求
         requests_by_slot = {}
         for src, slot in self.pending_requests:
             requests_by_slot.setdefault(slot, []).append(src)
@@ -175,14 +179,12 @@ class Node:
                     self.my_confirmed_rx_slots.add(slot)
                     confirms_to_send.append((winner, slot))
             elif self.protocol == 'DSTO':
-                # 兼容原有 DSTO 模型：接收端默认准入，主要依赖发送端两跳互斥限制
                 winner = random.choice(req_srcs)
                 self.S_R[self.id, slot] = 1
                 self.my_confirmed_rx_slots.add(slot)
                 confirms_to_send.append((winner, slot))
         self.pending_requests.clear()
 
-        # 2. 计算需求 N_dem 与 动态上限 N_max (两种协议共享公平调度逻辑)
         N_dem = math.ceil(len(self.queue) / self.L_slot)
 
         hop2 = self.network.neighbors_2hop[self.id]
@@ -204,13 +206,11 @@ class Node:
         current_held = len(self.my_confirmed_tx_slots)
         N_req = max(0, target_hold_limit - current_held)
 
-        # 3. 发起新的申请 (双协议分支)
         req_count = 0
         if self.target_dst is not None and N_req > 0:
             prioritized_candidates = []
 
             if self.protocol == 'Proposed':
-                # ====== 本文协议：向量化发送端约束 (判别式3-7) + 优先复用 (公式3-8) ======
                 neighbors_i_ex_dst = [m for m in self.network.neighbors_1hop[self.id] if m != self.target_dst]
                 if neighbors_i_ex_dst:
                     sum_neighbors_rx = np.sum(self.S_R[neighbors_i_ex_dst, :], axis=0)
@@ -243,22 +243,19 @@ class Node:
                 prioritized_candidates = omega_reuse + omega_empty
 
             elif self.protocol == 'DSTO':
-                # ====== DSTO 协议：向量化严格两跳互斥 ======
                 collision_domain = self.network.neighbors_1hop[self.id] + self.network.neighbors_2hop[self.id]
                 if collision_domain:
                     dsto_conflict_mask = np.any(self.S_T[collision_domain, :] == 1, axis=0)
                 else:
                     dsto_conflict_mask = np.zeros(self.N_Data, dtype=bool)
 
-                # 自身不能同时处于接收状态
                 dsto_conflict_mask = dsto_conflict_mask | (self.S_R[self.id, :] == 1)
                 dsto_conflict_mask[list(self.my_confirmed_tx_slots.keys())] = True
 
                 valid_slots = np.where(~dsto_conflict_mask)[0]
                 prioritized_candidates = valid_slots.tolist()
-                random.shuffle(prioritized_candidates)  # DSTO 不具备优先复用，纯随机盲选
+                random.shuffle(prioritized_candidates)
 
-            # 统一执行申请分配
             for slot in prioritized_candidates:
                 if req_count >= N_req: break
                 self.S_T[self.id, slot] = 1
@@ -269,7 +266,6 @@ class Node:
             if req_count > 0:
                 self.is_first_reservation = False
 
-        # ====== 控制信令发送判定逻辑 ======
         need_to_broadcast = bool(requests_to_send or confirms_to_send or self.just_released_slots)
         self.just_released_slots = False
 
@@ -285,6 +281,7 @@ class Node:
             return None
 
     def release_slot(self, slot, is_tx):
+        if self.protocol == 'CSMA/CA': return
         if is_tx:
             self.S_T[self.id, slot] = 0
             if slot in self.my_confirmed_tx_slots:
@@ -321,21 +318,41 @@ class Simulator:
             for node in self.nodes:
                 node.generate_traffic(zone, self.pkts_per_zone)
 
-            for k in range(N_Res):
-                active_node = self.nodes[k]
-                ctrl_msg = active_node.process_and_broadcast()
+            if self.protocol in ['Proposed', 'DSTO']:
+                for k in range(N_Res):
+                    active_node = self.nodes[k]
+                    ctrl_msg = active_node.process_and_broadcast()
 
-                if ctrl_msg is not None:
-                    for neighbor_id in self.network.neighbors_1hop[k]:
-                        self.nodes[neighbor_id].receive_ctrl_msg(ctrl_msg)
+                    if ctrl_msg is not None:
+                        for neighbor_id in self.network.neighbors_1hop[k]:
+                            self.nodes[neighbor_id].receive_ctrl_msg(ctrl_msg)
 
             zone_success = 0
+
             for slot in range(self.N_Data):
                 active_tx_list = []
-                for node in self.nodes:
-                    if slot in node.my_confirmed_tx_slots:
-                        target_dst = node.my_confirmed_tx_slots[slot]
-                        active_tx_list.append((node.id, target_dst))
+
+                if self.protocol in ['Proposed', 'DSTO']:
+                    for node in self.nodes:
+                        if slot in node.my_confirmed_tx_slots:
+                            target_dst = node.my_confirmed_tx_slots[slot]
+                            active_tx_list.append((node.id, target_dst))
+
+                elif self.protocol == 'CSMA/CA':
+                    contenders = []
+                    for node in self.nodes:
+                        if len(node.queue) > 0 and node.target_dst is not None:
+                            contenders.append((node, random.random()))
+                    contenders.sort(key=lambda x: x[1])
+
+                    for contender, _ in contenders:
+                        can_tx = True
+                        for active_tx, _dst in active_tx_list:
+                            if self.network.dist_matrix[contender.id][active_tx] <= self.network.R_inf:
+                                can_tx = False
+                                break
+                        if can_tx:
+                            active_tx_list.append((contender.id, contender.target_dst))
 
                 success_tx = self.network.check_physical_collision(active_tx_list)
 
@@ -351,139 +368,154 @@ class Simulator:
                             self.total_delay += (zone - pkt.gen_time)
                             self.total_delivered_pkts += 1
 
-                        if not sender_node.queue:
+                        if not sender_node.queue and self.protocol != 'CSMA/CA':
                             sender_node.release_slot(slot, is_tx=True)
                             self.nodes[receiver_id].release_slot(slot, is_tx=False)
 
             self.history_success_slots.append(zone_success)
 
     def get_metrics(self):
-        total_ctrl_overhead = sum(node.ctrl_msg_count for node in self.nodes)
-        avg_ctrl_overhead_per_node = total_ctrl_overhead / self.network.num_nodes
-
-        avg_delay = 0
-        if self.total_delivered_pkts > 0:
-            avg_delay = self.total_delay / self.total_delivered_pkts
-
         return {
-            'history_success_slots': self.history_success_slots,
-            'avg_ctrl_overhead_per_node': avg_ctrl_overhead_per_node,
-            'avg_delay': avg_delay
+            'history_success_slots': self.history_success_slots
         }
 
 
 # ==========================================
-# 实验二：网络密度压测与 DSTO 协议正面交锋 (输出为中文图表)
+# 实验二：网络密度压测与协议交锋 (拆分子图展示)
 # ==========================================
 def experiment_density_dsto_comparison(base_dir):
     print("\n" + "=" * 50)
-    print(" 实验二：密度压测对比 - 本文协议 VS DSTO (同拓扑沙盒) ")
+    print(" 实验二：密度压测对比 - 本文协议 VS DSTO VS CSMA/CA (同拓扑沙盒) ")
+    print(" 核心优化：可视化降噪，拆分多子图独立展示 ")
     print("=" * 50)
 
     N_NODES = 200
-    DENSITY_LIST = [10, 15, 20, 25, 30]
+    DENSITY_LIST = [4, 8, 10, 12, 15]
     TOTAL_ZONES = 60
     N_DATA_CAPACITY = 256
     R_TX = 30
 
-    hist_prop = {}
-    hist_dsto = {}
-    reuse_factors_prop = []
-    reuse_factors_dsto = []
-    overheads_prop = []
-    overheads_dsto = []
+    TOTAL_SLOTS_PER_ZONE = N_NODES + N_DATA_CAPACITY
+
+    hist_prop, hist_dsto, hist_csma = {}, {}, {}
+    utilization_prop, utilization_dsto, utilization_csma = [], [], []
 
     for d in DENSITY_LIST:
-        print(f">> 构建统一物理拓扑，网络密度(平均邻居): {d} ...")
+        print(f"\n>> 构建统一物理拓扑，网络密度(平均邻居): {d} ...")
         dynamic_area_size = math.sqrt((N_NODES * math.pi * R_TX ** 2) / d)
-
-        # 构建统一沙盒拓扑，保证绝对公平对比
         shared_network = Network(num_nodes=N_NODES, area_size=dynamic_area_size, R_tx=R_TX)
 
-        # ================= 运行本文协议 =================
+        # 1. 本文协议
         sim_prop = Simulator(network=shared_network, N_Data=N_DATA_CAPACITY, protocol='Proposed', num_zones=TOTAL_ZONES,
                              pkts_per_zone=10)
         sim_prop.run()
-        metrics_prop = sim_prop.get_metrics()
-        hist_prop[d] = metrics_prop['history_success_slots']
-
+        hist_prop[d] = sim_prop.get_metrics()['history_success_slots']
         steady_success_prop = np.mean(hist_prop[d][-10:])
-        reuse_factors_prop.append(steady_success_prop / N_DATA_CAPACITY)
-        overheads_prop.append(metrics_prop['avg_ctrl_overhead_per_node'])
+        utilization_prop.append(steady_success_prop / TOTAL_SLOTS_PER_ZONE)
 
-        # ================= 运行 DSTO 协议 =================
+        # 2. DSTO 协议
         sim_dsto = Simulator(network=shared_network, N_Data=N_DATA_CAPACITY, protocol='DSTO', num_zones=TOTAL_ZONES,
                              pkts_per_zone=10)
         sim_dsto.run()
-        metrics_dsto = sim_dsto.get_metrics()
-        hist_dsto[d] = metrics_dsto['history_success_slots']
-
+        hist_dsto[d] = sim_dsto.get_metrics()['history_success_slots']
         steady_success_dsto = np.mean(hist_dsto[d][-10:])
-        reuse_factors_dsto.append(steady_success_dsto / N_DATA_CAPACITY)
-        overheads_dsto.append(metrics_dsto['avg_ctrl_overhead_per_node'])
+        utilization_dsto.append(steady_success_dsto / TOTAL_SLOTS_PER_ZONE)
 
-        print(
-            f"    [本文协议] 并发数: {steady_success_prop:.1f} | 复用度: {reuse_factors_prop[-1]:.2f} | 开销: {overheads_prop[-1]:.2f}")
-        print(
-            f"    [DSTO协议] 并发数: {steady_success_dsto:.1f} | 复用度: {reuse_factors_dsto[-1]:.2f} | 开销: {overheads_dsto[-1]:.2f}")
+        # 3. CSMA/CA 协议
+        sim_csma = Simulator(network=shared_network, N_Data=N_DATA_CAPACITY, protocol='CSMA/CA', num_zones=TOTAL_ZONES,
+                             pkts_per_zone=10)
+        sim_csma.run()
+        hist_csma[d] = sim_csma.get_metrics()['history_success_slots']
+        steady_success_csma = np.mean(hist_csma[d][-10:])
+        utilization_csma.append(steady_success_csma / TOTAL_SLOTS_PER_ZONE)
 
-    # ================= 绘图 1: 双协议时序演化对比 (融合成一张图) =================
-    plt.figure(figsize=(10, 6))
-    cb_colors = ['#0072B2', '#E69F00', '#009E73', '#CC79A7', '#D55E00']
+        print(f"    [本文协议] 稳态并发数: {steady_success_prop:.1f} | 全网时隙利用率(η): {utilization_prop[-1]:.2f}")
+        print(f"    [DSTO协议] 稳态并发数: {steady_success_dsto:.1f} | 全网时隙利用率(η): {utilization_dsto[-1]:.2f}")
+        print(f"    [CSMA/CA ] 稳态并发数: {steady_success_csma:.1f} | 全网时隙利用率(η): {utilization_csma[-1]:.2f}")
+
+    # ================= 绘图 1: 三协议时序演化对比 (多子图分离展示) =================
+    fig, axes = plt.subplots(2, 3, figsize=(15, 10))
+    axes = axes.flatten()
+
+    # 用颜色区分“协议”而非密度，与第二张利用率图的配色保持统一
+    color_prop = '#D55E00'
+    color_csma = '#009E73'
+    color_dsto = '#0072B2'
+
+    # 找出全局的Y轴最大值，保证所有子图尺度一致，便于对比
+    max_y = max(
+        max(max(hist) for hist in hist_prop.values()),
+        max(max(hist) for hist in hist_dsto.values()),
+        max(max(hist) for hist in hist_csma.values())
+    )
 
     for idx, d in enumerate(DENSITY_LIST):
-        # 绘制本文协议 (实线)
-        plt.plot(range(TOTAL_ZONES), hist_prop[d], label=f'本文协议 (密度={d})', color=cb_colors[idx], linestyle='-',
-                 linewidth=2)
-        # 绘制 DSTO 协议 (虚线)
-        plt.plot(range(TOTAL_ZONES), hist_dsto[d], label=f'DSTO协议 (密度={d})', color=cb_colors[idx], linestyle='--',
-                 linewidth=2)
+        ax = axes[idx]
+        ax.plot(range(TOTAL_ZONES), hist_prop[d], label='本文协议 (优先复用)', color=color_prop, linestyle='-',
+                linewidth=2)
+        ax.plot(range(TOTAL_ZONES), hist_csma[d], label='CSMA/CA (载波侦听)', color=color_csma, linestyle=':',
+                linewidth=2)
+        ax.plot(range(TOTAL_ZONES), hist_dsto[d], label='DSTO (严格两跳互斥)', color=color_dsto, linestyle='--',
+                linewidth=2)
 
-    plt.title("时隙分配演化对比：本文协议 vs DSTO")
-    plt.xlabel("时间 (时区)")
-    plt.ylabel("全网成功并发时隙数")
-    plt.grid(True)
-    # 两列图例，避免太长遮挡画面
-    plt.legend(loc='lower right', ncol=2, fontsize=10)
+        ax.set_title(f"网络密度 = {d}")
+        ax.set_xlabel("时间 (时区)")
+        ax.set_ylabel("全网成功并发链路总数")
+        ax.set_ylim(0, max_y * 1.1)
+        ax.grid(True)
+
+    # 清理第6个空白子图（右下角），并将其用于放置全局图例
+    axes[5].axis('off')
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc='center', bbox_to_anchor=(0.83, 0.25), fontsize=14)
+
+    fig.suptitle("时隙分配/并发快照演化对比：不同密度下的协议动态演进", fontsize=18, fontweight='bold')
     plt.tight_layout()
-    plt.savefig(os.path.join(base_dir, "时隙分配演化_双协议对比.png"), dpi=300)
+    fig.subplots_adjust(top=0.92)  # 避免 suptitle 与子图标题重叠
+    plt.savefig(os.path.join(base_dir, "全网并发演化_三协议对比_分图版.png"), dpi=300)
     plt.close()
 
-    # ================= 绘图 2: 稳态核心指标对比 (仅复用度) =================
+    # ================= 绘图 2: 稳态核心指标对比 (全网时隙利用率 η) =================
     plt.figure(figsize=(8, 6))
 
-    plt.plot(DENSITY_LIST, reuse_factors_prop, marker='o', color='#D55E00', linewidth=2, markersize=8, label='本文协议')
-    plt.plot(DENSITY_LIST, reuse_factors_dsto, marker='s', color='#0072B2', linewidth=2, markersize=8,
-             label='DSTO 协议')
+    plt.plot(DENSITY_LIST, utilization_prop, marker='o', color=color_prop, linewidth=2, markersize=8,
+             label='本文协议 (优先复用)')
+    plt.plot(DENSITY_LIST, utilization_csma, marker='^', color=color_csma, linewidth=2, markersize=8,
+             label='CSMA/CA (载波侦听)')
+    plt.plot(DENSITY_LIST, utilization_dsto, marker='s', color=color_dsto, linewidth=2, markersize=8,
+             label='DSTO (严格两跳互斥)')
 
-    plt.title(f"时隙空间复用度稳态对比 (N={N_NODES})")
+    plt.title(f"全网时隙利用率 (η) 稳态对比 (N={N_NODES})")
     plt.xlabel("网络密度 (平均一跳邻居数量)")
-    plt.ylabel("空间复用度 (单时隙并发链路数)")
+    plt.ylabel("全网时隙利用率 η")
     plt.grid(True)
     plt.legend(fontsize=12, loc='upper right')
 
-    # 为复用度打上精确数值标签
-    for i, txt in enumerate(reuse_factors_prop):
-        plt.text(DENSITY_LIST[i], txt + 0.2, f"{txt:.2f}", ha='center', va='bottom', color='#D55E00', fontweight='bold')
-    for i, txt in enumerate(reuse_factors_dsto):
-        plt.text(DENSITY_LIST[i], txt - 0.2, f"{txt:.2f}", ha='center', va='top', color='#0072B2', fontweight='bold')
+    # 为利用率打上精确数值标签 (错开显示避免重叠)
+    for i, txt in enumerate(utilization_prop):
+        plt.text(DENSITY_LIST[i], txt + 0.15, f"{txt:.2f}", ha='center', va='bottom', color=color_prop,
+                 fontweight='bold')
+    for i, txt in enumerate(utilization_csma):
+        plt.text(DENSITY_LIST[i] + 0.3, txt, f"{txt:.2f}", ha='left', va='center', color=color_csma, fontweight='bold')
+    for i, txt in enumerate(utilization_dsto):
+        plt.text(DENSITY_LIST[i], txt - 0.15, f"{txt:.2f}", ha='center', va='top', color=color_dsto, fontweight='bold')
 
     plt.tight_layout()
-    plt.savefig(os.path.join(base_dir, "时隙空间复用度_稳态对比.png"), dpi=300)
+    plt.savefig(os.path.join(base_dir, "全网时隙利用率_稳态对比.png"), dpi=300)
     plt.close()
 
-    with open(os.path.join(base_dir, "实验数据_复用度对比.json"), 'w', encoding='utf-8') as f:
+    with open(os.path.join(base_dir, "实验数据_三协议时隙利用率对比.json"), 'w', encoding='utf-8') as f:
         json.dump({
             "density_list": DENSITY_LIST,
-            "prop": {"reuse": reuse_factors_prop, "overhead": overheads_prop},
-            "dsto": {"reuse": reuse_factors_dsto, "overhead": overheads_dsto}
+            "prop": {"utilization": utilization_prop},
+            "dsto": {"utilization": utilization_dsto},
+            "csma": {"utilization": utilization_csma}
         }, f, indent=4, ensure_ascii=False)
 
 
 if __name__ == "__main__":
-    # 使用中文命名文件夹，表明是对照复用度实验
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    MAIN_RESULTS_DIR = f"空间复用度对比实验_{timestamp}"
+    MAIN_RESULTS_DIR = f"时隙利用率多子图拆分实验_{timestamp}"
     os.makedirs(MAIN_RESULTS_DIR, exist_ok=True)
     print(f"🚀 初始化极速仿真套件，所有结果将保存至: {MAIN_RESULTS_DIR}/")
 
