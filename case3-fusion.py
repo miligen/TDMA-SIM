@@ -1,4 +1,3 @@
-# case3-fusion.py
 # 融合两个实验
 # 规模扩展性实验（原 case3）：节点数变，密度固定（动态放大面积）。
 # 密度压测实验（原 case3-better）：节点数固定，密度变（动态缩小面积）。
@@ -115,6 +114,9 @@ class Node:
         self.ctrl_msg_count = 0
         self.just_released_slots = False
 
+        # 兜底最大预约上限 (避免冷启动霸占)
+        self.HARD_CAP_LIMIT = 16
+
         self._assign_target()
 
     def _assign_target(self):
@@ -181,21 +183,32 @@ class Node:
                 confirms_to_send.append((winner, slot))
         self.pending_requests.clear()
 
-        # 2. 计算需求 (轻载多跳，直接取论文硬件上限 16)
+        # 2. 计算需求 N_dem 与 动态上限 N_max (结合公式与防冷启动霸占机制)
         N_dem = math.ceil(len(self.queue) / self.L_slot)
-        target_hold_limit = 16
-        current_held = len(self.my_confirmed_tx_slots)
-        N_req = max(0, min(N_dem, target_hold_limit) - current_held)
 
-        # 3. 发起新的申请
+        # 统计活跃二跳邻居数量：只要近期有占用状态即认为活跃
+        active_2hop_neighbors = set()
+        for m in self.network.neighbors_2hop[self.id]:
+            if np.any(self.S_T[m, :]) or np.any(self.S_R[m, :]):
+                active_2hop_neighbors.add(m)
+
+        # 动态计算上限 (公式 3-3)，并结合 HARD_CAP_LIMIT 进行硬兜底
+        N_max_dynamic = max(1, self.N_Data // (len(active_2hop_neighbors) + 1))
+        N_max = min(N_max_dynamic, self.HARD_CAP_LIMIT)
+
+        target_hold_limit = min(N_dem, N_max)
+        current_held = len(self.my_confirmed_tx_slots)
+        N_req = max(0, target_hold_limit - current_held)
+
+        # 3. 发起新的申请 (基于公式 3-8 的优先复用策略)
         req_count = 0
         if self.target_dst is not None and N_req > 0:
-            available_slots = list(range(self.N_Data))
-            random.shuffle(available_slots)
+            omega_reuse = []
+            omega_empty = []
 
-            for slot in available_slots:
-                if req_count >= N_req: break
+            for slot in range(self.N_Data):
                 if slot not in self.my_confirmed_tx_slots:
+                    # ---- a. 发送端无冲突约束校验 (判别式 3-7) ----
                     sum_neighbors_rx = sum(
                         self.S_R[m, slot] for m in self.network.neighbors_1hop[self.id] if m != self.target_dst)
                     B_i_T = self._B_T(self.id, slot)
@@ -203,10 +216,27 @@ class Node:
                     B_j_T = self._B_T(self.target_dst, slot)
 
                     if (sum_neighbors_rx + B_i_T + S_NT_j + B_j_T) == 0:
-                        self.S_T[self.id, slot] = 1
-                        requests_to_send.append((self.target_dst, slot))
-                        self.pending_my_requests.add(slot)
-                        req_count += 1
+                        # ---- b. 计算复用指示函数 U(tau) 实现优先复用 (公式 3-8) ----
+                        U_tau = sum(self.S_T[m, slot] for m in self.network.neighbors_1hop[self.id])
+
+                        if U_tau >= 1:
+                            omega_reuse.append(slot)
+                        else:
+                            omega_empty.append(slot)
+
+            # 打乱子集内部顺序，保证同级间的随机选取
+            random.shuffle(omega_reuse)
+            random.shuffle(omega_empty)
+
+            # 优先从 omega_reuse 挑选，不足再从 omega_empty 挑选
+            prioritized_candidates = omega_reuse + omega_empty
+
+            for slot in prioritized_candidates:
+                if req_count >= N_req: break
+                self.S_T[self.id, slot] = 1
+                requests_to_send.append((self.target_dst, slot))
+                self.pending_my_requests.add(slot)
+                req_count += 1
 
         # ====== 控制信令发送判定逻辑 (静默机制) ======
         need_to_broadcast = False
@@ -256,7 +286,6 @@ class Simulator:
         self.global_success_slots = 0
         self.history_success_slots = []
 
-        # 新增：时延统计指标
         self.total_delay = 0
         self.total_delivered_pkts = 0
 
@@ -292,12 +321,9 @@ class Simulator:
                     sender_node = self.nodes[sender_id]
                     if len(sender_node.queue) > 0:
                         pkt = sender_node.queue.pop(0)
-
-                        # 统计时延：当前时区减去数据包生成的时区
                         self.total_delay += (zone - pkt.gen_time)
                         self.total_delivered_pkts += 1
 
-                    # 队列发空主动释放
                     if len(sender_node.queue) == 0:
                         sender_node.release_slot(slot, is_tx=True)
                         self.nodes[receiver_id].release_slot(slot, is_tx=False)
@@ -306,6 +332,7 @@ class Simulator:
 
     def get_metrics(self):
         total_ctrl_overhead = sum(node.ctrl_msg_count for node in self.nodes)
+        avg_ctrl_overhead_per_node = total_ctrl_overhead / self.num_nodes
 
         avg_delay = 0
         if self.total_delivered_pkts > 0:
@@ -313,7 +340,7 @@ class Simulator:
 
         return {
             'history_success_slots': self.history_success_slots,
-            'control_overhead': total_ctrl_overhead,
+            'avg_ctrl_overhead_per_node': avg_ctrl_overhead_per_node,
             'avg_delay': avg_delay
         }
 
@@ -322,7 +349,6 @@ class Simulator:
 # 辅助模块：绘图与结果保存
 # ==========================================
 def plot_and_save_topology(network, title_suffix, filename):
-    """绘制节点位置与连线关系图"""
     plt.figure(figsize=(8, 8))
     coords = network.coords
 
@@ -353,10 +379,10 @@ def experiment_scalability(base_dir):
     TOTAL_ZONES = 60
     N_DATA_CAPACITY = 256
     R_TX = 30
-    TARGET_DENSITY = 15  # 保持密度恒定
+    TARGET_DENSITY = 15
 
     history_allocations = {}
-    overheads = []
+    overheads_per_node = []
     delays = []
 
     for n in nodes_list:
@@ -371,31 +397,37 @@ def experiment_scalability(base_dir):
         metrics = sim.get_metrics()
         hist = metrics['history_success_slots']
         history_allocations[n] = hist
-        overheads.append(metrics['control_overhead'])
+        overheads_per_node.append(metrics['avg_ctrl_overhead_per_node'])
         delays.append(metrics['avg_delay'])
 
         steady_slots = np.mean(hist[-10:])
         print(
-            f"    [完成] 稳态并发数: {steady_slots:.1f}, 开销: {metrics['control_overhead']}, 平均时延: {metrics['avg_delay']:.2f} 时区")
+            f"    [完成] 稳态并发数: {steady_slots:.1f}, 单节点开销: {metrics['avg_ctrl_overhead_per_node']:.2f}, 平均时延: {metrics['avg_delay']:.2f} 时区")
 
     # 绘制与保存图表
     plt.figure(figsize=(14, 5))
 
+    # 颜色高区分度方案
+    colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd']
+
     plt.subplot(1, 2, 1)
-    for n in nodes_list:
-        plt.plot(range(TOTAL_ZONES), history_allocations[n], label=f'{n} 节点')
-    plt.axhline(y=N_DATA_CAPACITY, color='black', linestyle='--', alpha=0.5, label='物理容量上限(256)')
+    for idx, n in enumerate(nodes_list):
+        plt.plot(range(TOTAL_ZONES), history_allocations[n], label=f'{n} 节点', color=colors[idx], linewidth=2)
+    # 取消错误的物理容量上限线
     plt.title("时隙分配随时间变化 (验证空间复用)")
     plt.xlabel("时间 (时区)")
     plt.ylabel("全网成功分配的 Tx 时隙总数")
     plt.grid(True)
-    plt.legend(loc='upper left')
+    # 图例移至右下角，避免遮挡
+    plt.legend(loc='lower right')
 
     plt.subplot(1, 2, 2)
-    plt.plot(nodes_list, overheads, marker='s', color='g', linewidth=2)
+    plt.plot(nodes_list, overheads_per_node, marker='s', color='#d62728', linewidth=2)
     plt.title("控制协议开销 (验证扩展性)")
     plt.xlabel("节点数量 (个)")
-    plt.ylabel("累计控制信令总数")
+    plt.ylabel("单节点平均控制信令总数")
+    # Y轴设置一个从0开始的范围，以便更好地看清平稳度
+    plt.ylim(0, max(overheads_per_node) * 1.5)
     plt.grid(True)
 
     plt.tight_layout()
@@ -407,7 +439,7 @@ def experiment_scalability(base_dir):
     with open(os.path.join(base_dir, "EXP1_metadata.json"), 'w', encoding='utf-8') as f:
         json.dump({
             "nodes_list": nodes_list,
-            "overheads": overheads,
+            "overheads_per_node": overheads_per_node,
             "avg_delays": delays,
             "history": history_allocations
         }, f, indent=4, ensure_ascii=False)
@@ -429,7 +461,7 @@ def experiment_density(base_dir):
 
     history_allocations = {}
     steady_throughputs = []
-    overheads = []
+    overheads_per_node = []
     delays = []
 
     for d in DENSITY_LIST:
@@ -440,7 +472,6 @@ def experiment_density(base_dir):
                         num_zones=TOTAL_ZONES, pkts_per_zone=10,
                         R_tx=R_TX, area_size=dynamic_area_size)
 
-        # 保存对应的拓扑图
         topo_path = os.path.join(base_dir, f"EXP2_topology_density_{d}.png")
         plot_and_save_topology(sim.network, f"节点={N_NODES}, 密度={d}", topo_path)
 
@@ -450,21 +481,22 @@ def experiment_density(base_dir):
         hist = metrics['history_success_slots']
         history_allocations[d] = hist
 
-        overheads.append(metrics['control_overhead'])
+        overheads_per_node.append(metrics['avg_ctrl_overhead_per_node'])
         delays.append(metrics['avg_delay'])
 
         steady_slots = np.mean(hist[-10:])
         steady_throughputs.append(steady_slots)
         print(
-            f"    [完成] 稳态并发数: {steady_slots:.1f}, 开销: {metrics['control_overhead']}, 平均时延: {metrics['avg_delay']:.2f} 时区")
+            f"    [完成] 稳态并发数: {steady_slots:.1f}, 单节点开销: {metrics['avg_ctrl_overhead_per_node']:.2f}, 平均时延: {metrics['avg_delay']:.2f} 时区")
 
     # 绘制与保存图表
     plt.figure(figsize=(14, 5))
+    colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd']
 
     plt.subplot(1, 2, 1)
-    for d in DENSITY_LIST:
-        plt.plot(range(TOTAL_ZONES), history_allocations[d], label=f'密度={d}')
-    plt.axhline(y=N_DATA_CAPACITY, color='black', linestyle='--', alpha=0.5, label='物理容量上限')
+    for idx, d in enumerate(DENSITY_LIST):
+        plt.plot(range(TOTAL_ZONES), history_allocations[d], label=f'密度={d}', color=colors[idx], linewidth=2)
+    # 取消错误的物理容量上限线
     plt.title(f"不同密度下的空间复用 (N={N_NODES})")
     plt.xlabel("时间 (时区)")
     plt.ylabel("全网成功并发时隙数")
@@ -473,16 +505,16 @@ def experiment_density(base_dir):
 
     plt.subplot(1, 2, 2)
     ax1 = plt.gca()
-    line1 = ax1.plot(DENSITY_LIST, steady_throughputs, marker='o', color='blue', linewidth=2, label='稳态吞吐量')
+    line1 = ax1.plot(DENSITY_LIST, steady_throughputs, marker='o', color='#1f77b4', linewidth=2, label='稳态吞吐量')
     ax1.set_xlabel("网络密度 (平均邻居数)")
-    ax1.set_ylabel("稳态并发吞吐量", color='blue')
-    ax1.tick_params(axis='y', labelcolor='blue')
+    ax1.set_ylabel("稳态并发吞吐量", color='#1f77b4')
+    ax1.tick_params(axis='y', labelcolor='#1f77b4')
     ax1.grid(True)
 
     ax2 = ax1.twinx()
-    line2 = ax2.plot(DENSITY_LIST, overheads, marker='s', color='red', linewidth=2, label='控制开销')
-    ax2.set_ylabel("累计控制开销", color='red')
-    ax2.tick_params(axis='y', labelcolor='red')
+    line2 = ax2.plot(DENSITY_LIST, overheads_per_node, marker='s', color='#d62728', linewidth=2, label='单节点平均开销')
+    ax2.set_ylabel("单节点平均控制开销", color='#d62728')
+    ax2.tick_params(axis='y', labelcolor='#d62728')
 
     lines = line1 + line2
     labels = [l.get_label() for l in lines]
@@ -499,20 +531,18 @@ def experiment_density(base_dir):
         json.dump({
             "density_list": DENSITY_LIST,
             "steady_throughputs": steady_throughputs,
-            "overheads": overheads,
+            "overheads_per_node": overheads_per_node,
             "avg_delays": delays,
             "history": history_allocations
         }, f, indent=4, ensure_ascii=False)
 
 
 if __name__ == "__main__":
-    # 创建带时间戳的总结果文件夹
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     MAIN_RESULTS_DIR = f"Simulation_Suite_{timestamp}"
     os.makedirs(MAIN_RESULTS_DIR, exist_ok=True)
     print(f"🚀 初始化仿真套件，所有结果将保存至: {MAIN_RESULTS_DIR}/")
 
-    # 依次执行两大维度的实验
     experiment_scalability(MAIN_RESULTS_DIR)
     experiment_density(MAIN_RESULTS_DIR)
 
