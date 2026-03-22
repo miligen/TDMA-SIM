@@ -16,8 +16,8 @@ from matplotlib.font_manager import FontProperties
 # ==========================================
 # 0. 用户路径配置 (请修改这里！！！)
 # ==========================================
-data_dir_exp1 = r"/实验一数据：可拓展性"
-data_dir_exp2 = r"/实验一数据：可拓展性"
+data_dir_exp1 = r"/exp1可拓展性"
+data_dir_exp2 = r"/exp1可拓展性"
 
 file_path_exp1 = os.path.join(data_dir_exp1, "EXP1_metadata.json")
 file_path_exp2 = os.path.join(data_dir_exp2, "EXP2_metadata.json")

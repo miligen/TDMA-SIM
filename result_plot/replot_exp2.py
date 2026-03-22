@@ -25,7 +25,7 @@ mpl.rcParams.update({
 # 2. 路径与参数配置
 # ==========================================
 # 请确保该路径下的 JSON 文件已经通过第一步重新生成，包含了 history 数据
-data_path = r"C:\Users\Lei\Documents\lei毕设\work-sapce\TDMA-SIM\实验一：同密度下三种协议时隙利用率对比\实验数据_三协议时隙利用率对比.json"
+data_path = r"/exp2协议对比\实验数据_三协议时隙利用率对比.json"
 output_dir = os.path.dirname(data_path)
 
 # 我们只要这三个特定密度的图

@@ -327,7 +327,7 @@ class Simulator:
 # ==========================================
 # 实验模块与本地存储 (自动出图与存元数据)
 # ==========================================
-RESULTS_DIR = "simulation_results"
+RESULTS_DIR = "exp_results/simulation_results"
 
 
 def run_use_case_1():
