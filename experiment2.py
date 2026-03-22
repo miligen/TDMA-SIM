@@ -1,5 +1,5 @@
-# 实验三：异构流量下时隙预约性能验证 (本文协议 vs Fixed-TDMA)
-# 优化点：1. 扩充异构度组数； 2. 新增时区吞吐量(成功包数)时序演化双子图
+# 实验三：异构流量下时隙预约性能验证 (本文协议 vs DSTO 刚性分配)
+# 优化点：合并时序演化双子图至单图，并精选 3 组代表性异构度进行高清对比绘制。
 import numpy as np
 import math
 import random
@@ -77,7 +77,7 @@ class Node:
 
         self.queue = []
         self.target_dst = None
-        self.is_heavy = False  # 标识是否为重载节点
+        self.is_heavy = False
 
         num_nodes = network.num_nodes
         self.S_T = np.zeros((num_nodes, N_Data), dtype=int)
@@ -102,7 +102,6 @@ class Node:
 
     def generate_traffic(self, current_time, rate):
         if self.target_dst is not None:
-            # 浮点数速率的概率补偿，确保宏观数学期望绝对精准
             num_pkts = int(rate) + (1 if random.random() < (rate % 1) else 0)
             self.queue.extend([Packet(random.randint(1, 100000), current_time) for _ in range(num_pkts)])
 
@@ -246,7 +245,6 @@ class Simulator:
 
         self.nodes = [Node(i, self.network, N_Data, L_slot=1, protocol=protocol) for i in range(network.num_nodes)]
 
-        # 将前 20% 节点划分为重载节点
         num_heavy = int(0.2 * network.num_nodes)
         for i in range(num_heavy):
             self.nodes[i].is_heavy = True
@@ -258,7 +256,6 @@ class Simulator:
     def run(self):
         N_Res = self.network.num_nodes
         for zone in range(self.num_zones):
-            # 按角色生成异构流量
             for node in self.nodes:
                 if node.is_heavy:
                     node.generate_traffic(zone, self.rate_heavy)
@@ -276,7 +273,6 @@ class Simulator:
                 active_tx_list = []
                 for node in self.nodes:
                     if slot in node.my_confirmed_tx_slots:
-                        # Fixed-TDMA：无数据也强行占用传输时间 (发送 Dummy 数据以维持时隙锁定)
                         if len(node.queue) > 0 or self.protocol == 'Fixed-TDMA':
                             active_tx_list.append((node.id, node.target_dst))
 
@@ -285,7 +281,6 @@ class Simulator:
                 if success_tx:
                     for sender_id, receiver_id in success_tx:
                         sender_node = self.nodes[sender_id]
-                        # 仅统计实际交付了业务数据包的传输
                         if len(sender_node.queue) > 0:
                             pkt = sender_node.queue.pop(0)
                             zone_success += 1
@@ -293,12 +288,10 @@ class Simulator:
                                 self.heavy_delay_sum += (zone - pkt.gen_time)
                                 self.heavy_pkts_delivered += 1
 
-                        # 本文协议按需主动释放，Fixed-TDMA 占而不让
                         if len(sender_node.queue) == 0 and self.protocol == 'Proposed':
                             sender_node.release_slot(slot, is_tx=True)
                             self.nodes[receiver_id].release_slot(slot, is_tx=False)
 
-            # 记录该时区内成功交付的总数据包数（反映真实吞吐量）
             self.history_success_slots.append(zone_success)
 
     def get_metrics(self):
@@ -315,7 +308,7 @@ class Simulator:
 # ==========================================
 def experiment_heterogeneous_traffic(base_dir):
     print("\n" + "=" * 50)
-    print(" 实验三：异构流量下时隙预约性能验证 (本文协议 vs Fixed-TDMA) ")
+    print(" 实验三：异构流量下时隙预约性能验证 (本文协议 vs DSTO) ")
     print("=" * 50)
 
     N_NODES = 200
@@ -324,29 +317,29 @@ def experiment_heterogeneous_traffic(base_dir):
     R_TX = 30
     TOTAL_SLOTS_PER_ZONE = N_NODES + N_DATA_CAPACITY
 
-    # 扩充为 7 组异构度，使折线过渡更平滑
+    # 包含 7 组异构度以用于稳态折线绘制
     H_LIST = [1, 5, 10, 20, 30, 40, 50]
+
+    # 选取 3 组代表性异构度用于时序演化绘图 (均匀基线, 中度异构, 极端异构)
+    H_SELECTED_FOR_TS = [1, 10, 50]
 
     utilization_prop = []
     utilization_fixed = []
     delay_prop = []
     delay_fixed = []
 
-    # 用于存储时序演化数据
     time_series_prop = {}
     time_series_fixed = {}
 
-    # 锁定拓扑，控制变量（中等密度，保证干扰充分交叠）
     dynamic_area_size = math.sqrt((N_NODES * math.pi * R_TX ** 2) / 15)
     shared_network = Network(num_nodes=N_NODES, area_size=dynamic_area_size, R_tx=R_TX)
 
     for H in H_LIST:
-        # 严格数学推导：保证 40*L_heavy + 160*L_light = 2000
         rate_light = 50.0 / (H + 4)
         rate_heavy = H * rate_light
         print(f">> 异构度 H={H:<2} | 重载速率={rate_heavy:>5.2f} | 轻载速率={rate_light:>5.2f}")
 
-        # 1. 本文协议 (按需动态)
+        # 1. 本文协议
         sim_prop = Simulator(shared_network, N_DATA_CAPACITY, 'Proposed', TOTAL_ZONES, rate_heavy, rate_light)
         sim_prop.run()
         metrics_prop = sim_prop.get_metrics()
@@ -356,7 +349,7 @@ def experiment_heterogeneous_traffic(base_dir):
         utilization_prop.append(util_prop)
         delay_prop.append(metrics_prop['avg_heavy_delay_ms'])
 
-        # 2. Fixed-TDMA (静态刚性)
+        # 2. DSTO (Fixed-TDMA 刚性分配)
         sim_fixed = Simulator(shared_network, N_DATA_CAPACITY, 'Fixed-TDMA', TOTAL_ZONES, rate_heavy, rate_light)
         sim_fixed.run()
         metrics_fixed = sim_fixed.get_metrics()
@@ -367,18 +360,15 @@ def experiment_heterogeneous_traffic(base_dir):
         delay_fixed.append(metrics_fixed['avg_heavy_delay_ms'])
 
         print(f"    [本文协议] 稳态利用率(η): {util_prop:.2f} | 重载时延: {delay_prop[-1]:.1f} ms")
-        print(f"    [Fixed-TDMA] 稳态利用率(η): {util_fixed:.2f} | 重载时延: {delay_fixed[-1]:.1f} ms")
+        print(f"    [DSTO    ] 稳态利用率(η): {util_fixed:.2f} | 重载时延: {delay_fixed[-1]:.1f} ms")
 
     # ================= 绘图 1: 全网时隙利用率 (稳态) =================
     plt.figure(figsize=(7, 5))
-    plt.plot(H_LIST, utilization_prop, marker='o', color='#D55E00', linewidth=2, markersize=8,
-             label='本文协议 (按需动态预约)')
-    plt.plot(H_LIST, utilization_fixed, marker='s', color='#0072B2', linewidth=2, markersize=8,
-             label='Fixed-TDMA (静态刚性分配)')
-
+    plt.plot(H_LIST, utilization_prop, marker='o', color='#D55E00', linewidth=2, markersize=8, label='本文时隙预约方法')
+    plt.plot(H_LIST, utilization_fixed, marker='s', color='#0072B2', linewidth=2, markersize=8, label='DSTO')
     plt.title("不同流量异构度下的全网时隙利用率对比", fontsize=14, fontweight='bold')
     plt.xlabel("网络流量异构度 H (重载速率 / 轻载速率)")
-    plt.ylabel("全网时隙利用率 η")
+    plt.ylabel("全网时隙利用率 (允许大于1的系统级效率)")
     plt.grid(True)
     plt.legend(fontsize=11)
     plt.tight_layout()
@@ -387,16 +377,11 @@ def experiment_heterogeneous_traffic(base_dir):
 
     # ================= 绘图 2: 重载节点端到端时延 (稳态) =================
     plt.figure(figsize=(7, 5))
-    plt.plot(H_LIST, delay_prop, marker='o', color='#009E73', linewidth=2, markersize=8,
-             label='本文协议 (按需动态预约)')
-    plt.plot(H_LIST, delay_fixed, marker='^', color='#CC79A7', linewidth=2, markersize=8,
-             label='Fixed-TDMA (静态刚性分配)')
-
+    plt.plot(H_LIST, delay_prop, marker='o', color='#009E73', linewidth=2, markersize=8, label='本文时隙预约方法')
+    plt.plot(H_LIST, delay_fixed, marker='^', color='#CC79A7', linewidth=2, markersize=8, label='DSTO')
     plt.title("不同协议下重载节点的平均端到端时延对比", fontsize=14, fontweight='bold')
     plt.xlabel("网络流量异构度 H (重载速率 / 轻载速率)")
     plt.ylabel("重载节点平均端到端时延 (ms)")
-
-    # 时延呈指数爆炸，截断 Y 轴以突出平稳的绿色曲线
     y_max = min(max(delay_fixed), 3000)
     plt.ylim(0, y_max * 1.1)
     plt.grid(True)
@@ -405,37 +390,36 @@ def experiment_heterogeneous_traffic(base_dir):
     plt.savefig(os.path.join(base_dir, "稳态重载节点平均时延_异构流量对比.png"), dpi=300)
     plt.close()
 
-    # ================= 绘图 3: 全网成功传输总包数随时间演化 (双子图) =================
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5), sharey=True)
+    # ================= 绘图 3: 优化后的单图融合时序演化 (精选 3 组 H) =================
+    plt.figure(figsize=(10, 6))
 
-    # 使用包含 7 种颜色的高区分度色板
-    colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b', '#e377c2']
+    # 为选定的 3 组异构度分配颜色
+    colors = {1: '#009E73', 10: '#E69F00', 50: '#D55E00'}
 
-    # 左子图：本文协议
-    for idx, H in enumerate(H_LIST):
-        axes[0].plot(range(TOTAL_ZONES), time_series_prop[H], label=f'异构度 H={H}', color=colors[idx], linewidth=2)
-    axes[0].set_title("本文协议 (按需动态预约)", fontsize=14)
-    axes[0].set_xlabel("时间 (时区)")
-    axes[0].set_ylabel("全网单时区成功交付数据包总数")
-    axes[0].grid(True)
-    axes[0].legend(loc='lower right')
+    for H in H_SELECTED_FOR_TS:
+        # 绘制本文协议 (实线)
+        plt.plot(range(TOTAL_ZONES), time_series_prop[H],
+                 label=f'本文方法 (H={H})', color=colors[H], linestyle='-', linewidth=2.5)
+
+        # 绘制 DSTO 协议 (虚线)
+        plt.plot(range(TOTAL_ZONES), time_series_fixed[H],
+                 label=f'DSTO (H={H})', color=colors[H], linestyle='--', linewidth=2.5)
 
     # 绘制 2000 的期望基准线
-    axes[0].axhline(y=2000, color='gray', linestyle='--', alpha=0.7, label='物理到达率基准 (2000包/时区)')
+    plt.axhline(y=2000, color='gray', linestyle=':', linewidth=2, alpha=0.8, label='全网物理到达率基准 (2000包/时区)')
 
-    # 右子图：Fixed-TDMA
-    for idx, H in enumerate(H_LIST):
-        axes[1].plot(range(TOTAL_ZONES), time_series_fixed[H], label=f'异构度 H={H}', color=colors[idx], linewidth=2)
-    axes[1].set_title("Fixed-TDMA (静态刚性分配)", fontsize=14)
-    axes[1].set_xlabel("时间 (时区)")
-    axes[1].grid(True)
+    plt.title("特定流量异构度下全网数据包交付量的时序演化对比", fontsize=15, fontweight='bold')
+    plt.xlabel("时间 (时区)", fontsize=12)
+    plt.ylabel("全网单时区成功交付数据包总数", fontsize=12)
 
-    # 为右图也画上基准线
-    axes[1].axhline(y=2000, color='gray', linestyle='--', alpha=0.7)
+    # 设置合理的 Y 轴范围以包裹曲线和基准线
+    plt.ylim(0, 2500)
+    plt.grid(True, linestyle='--', alpha=0.7)
 
-    fig.suptitle("不同异构度下全网成功传输数据包数量之时序演化对比", fontsize=16, fontweight='bold', y=0.98)
+    # 使用两列图例，避免占据太多图表空间
+    plt.legend(loc='lower right', ncol=2, fontsize=11, framealpha=0.9)
     plt.tight_layout()
-    plt.savefig(os.path.join(base_dir, "瞬态全网交付包数演化_异构流量双子图.png"), dpi=300)
+    plt.savefig(os.path.join(base_dir, "瞬态全网交付包数演化_精选三组单图融合.png"), dpi=300)
     plt.close()
 
     # 导出 JSON 数据

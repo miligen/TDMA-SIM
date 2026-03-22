@@ -507,9 +507,18 @@ def experiment_density_dsto_comparison(base_dir):
     with open(os.path.join(base_dir, "实验数据_三协议时隙利用率对比.json"), 'w', encoding='utf-8') as f:
         json.dump({
             "density_list": DENSITY_LIST,
-            "prop": {"utilization": utilization_prop},
-            "dsto": {"utilization": utilization_dsto},
-            "csma": {"utilization": utilization_csma}
+            "prop": {
+                "utilization": utilization_prop,
+                "history": hist_prop  # 新增：保存时序演化数据
+            },
+            "dsto": {
+                "utilization": utilization_dsto,
+                "history": hist_dsto  # 新增：保存时序演化数据
+            },
+            "csma": {
+                "utilization": utilization_csma,
+                "history": hist_csma  # 新增：保存时序演化数据
+            }
         }, f, indent=4, ensure_ascii=False)
 
 
