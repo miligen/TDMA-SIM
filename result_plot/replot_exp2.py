@@ -25,11 +25,11 @@ mpl.rcParams.update({
 # 2. 路径与参数配置
 # ==========================================
 # 请确保该路径下的 JSON 文件已经通过第一步重新生成，包含了 history 数据
-data_path = r"/exp2协议对比\实验数据_三协议时隙利用率对比.json"
+data_path = r"../exp_results_used/exp2_协议对比_20260323_020036/实验数据_三协议时隙利用率对比.json"
 output_dir = os.path.dirname(data_path)
 
 # 我们只要这三个特定密度的图
-target_densities = [4, 8, 12]
+target_densities = [8, 10, 12]
 
 # 统一视觉基因配色
 colors = {
@@ -61,9 +61,9 @@ for d in target_densities:
     zones = range(len(hist_prop[d_str]))
 
     # 绘制三条曲线，线宽加粗以增强视觉冲击
-    plt.plot(zones, hist_prop[d_str], label='本文时隙预约方法', color=colors['prop'], linestyle='-', linewidth=2.5)
-    plt.plot(zones, hist_csma[d_str], label='CSMA/CA', color=colors['csma'], linestyle=':', linewidth=2.5)
-    plt.plot(zones, hist_dsto[d_str], label='DSTO', color=colors['dsto'], linestyle='--', linewidth=2.5)
+    plt.plot(zones, hist_prop[d_str], label='本文时隙预约方法', color=colors['prop'], linestyle='-', linewidth=1.5)
+    plt.plot(zones, hist_csma[d_str], label='CSMA/CA', color=colors['csma'], linestyle=':', linewidth=1.5)
+    plt.plot(zones, hist_dsto[d_str], label='DSTO', color=colors['dsto'], linestyle='--', linewidth=1.5)
 
     # 完全契合要求的标题与坐标轴标签
     plt.title(f"随机拓扑场景下平均邻节点数为 {d} 时的全网时隙利用程度", fontweight='bold', pad=15)
@@ -72,7 +72,7 @@ for d in target_densities:
 
     # 根据数据动态设置 Y 轴上限，留出 15% 的空白放图例
     max_y = max(max(hist_prop[d_str]), max(hist_csma[d_str]), max(hist_dsto[d_str]))
-    plt.ylim(0, max_y * 1.15)
+    plt.ylim(500, max_y * 1.05)
 
     plt.grid(True, linestyle='--', alpha=0.7)
     plt.legend(loc='lower right', framealpha=0.9)

@@ -338,7 +338,7 @@ def experiment_heterogeneous_traffic(base_dir):
     time_series_prop = {}
     time_series_fixed = {}
 
-    dynamic_area_size = math.sqrt((N_NODES * math.pi * R_TX ** 2) / 15)
+    dynamic_area_size = math.sqrt((N_NODES * math.pi * R_TX ** 2) / 6)
     shared_network = Network(num_nodes=N_NODES, area_size=dynamic_area_size, R_tx=R_TX)
 
     for H in H_LIST:
