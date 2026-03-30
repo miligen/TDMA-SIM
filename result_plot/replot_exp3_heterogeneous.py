@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# 实验三：异构流量离线高清绘图脚本 (任意选取 H 值，融合单图展示)
+# 实验三：异构流量离线高清绘图脚本 (选取 H=5, 10, 50 融合单图展示)
 import json
 import matplotlib.pyplot as plt
 import os
@@ -8,7 +8,7 @@ import matplotlib as mpl
 # ==========================================
 # 1. 字体与排版全局设置
 # ==========================================
-mpl.rcParams['font.sans-serif'] = ['SimSun']  # 确保中文正常显示
+mpl.rcParams['font.sans-serif'] = ['SimSun', 'Times New Roman']  # 确保中文正常显示为宋体
 mpl.rcParams['axes.unicode_minus'] = False
 
 # 统一调大字体，满足论文高清插入需求
@@ -28,13 +28,8 @@ mpl.rcParams.update({
 data_path = r"../exp_results_used/exp3_流量异构_20260324_025647/实验数据_异构流量性能对比.json"
 output_dir = os.path.dirname(data_path)
 
-# 💡 在这里任意修改你想要提取画图的异构度 H 组数！
-# 例如想看 1, 20, 50 就改成 [1, 20, 50]
-H_SELECTED_FOR_TS = [1, 10, 50]
-
-# 为不同的 H 值预设一组高区分度颜色 (支持最多7组)
-color_palette = ['#009E73', '#E69F00', '#D55E00', '#0072B2', '#CC79A7', '#8c564b', '#e377c2']
-colors = {h: color_palette[i % len(color_palette)] for i, h in enumerate(H_SELECTED_FOR_TS)}
+# 💡 修改为提取 5, 10, 50 三组数据
+H_SELECTED_FOR_TS = [5, 10, 50]
 
 # ==========================================
 # 3. 解析数据并绘图
@@ -54,22 +49,23 @@ time_series_fixed = data["Fixed_TDMA"]["time_series"]
 # ----------------------------------------------------
 # 绘制：节点流量分布不均条件下全网成功发送数据包总数仿真结果图
 # ----------------------------------------------------
-plt.figure(figsize=(10, 6))
+plt.figure(figsize=(10, 6), dpi=300)
 
 TOTAL_ZONES = len(list(time_series_prop.values())[0])
 
-# 为选定的 3 组异构度分配颜色、线型和散点标记
-colors = {1: '#009E73', 10: '#E69F00', 50: '#D55E00'}
-markers = {1: 'o', 10: 's', 50: '^'}  # 圆圈，方块，三角
+# 为选定的 3 组异构度分配颜色、线型和散点标记 (将键值 1 修改为 5)
+colors = {5: '#009E73', 10: '#E69F00', 50: '#D55E00'}
+markers = {5: 'o', 10: 's', 50: '^'}  # 圆圈，方块，三角
 
 # 设置标记的错开位置 (起始偏移量, 标记间隔)
-# 比如间隔设为 6，H=1 从 0 开始，H=10 从 2 开始，H=50 从 4 开始，完美错开！
-mark_shift = {1: 0, 10: 2, 50: 4}
+# 间隔设为 6，H=5 从 0 开始，H=10 从 2 开始，H=50 从 4 开始，完美错开不重叠！
+mark_shift = {5: 0, 10: 2, 50: 4}
 MARKER_INTERVAL = 6
 
 for H in H_SELECTED_FOR_TS:
     h_str = str(H)
     if h_str not in time_series_prop or h_str not in time_series_fixed:
+        print(f"⚠️ 警告：JSON 数据中找不到异构度 H={H} 的数据。")
         continue
 
     # 1. 绘制本文协议 (实线 + 错位散点)
@@ -78,12 +74,11 @@ for H in H_SELECTED_FOR_TS:
              linewidth=1.5, marker=markers[H], markersize=8,
              markevery=(mark_shift[H], MARKER_INTERVAL))
 
-    # 2. 绘制 DSTO 协议 (虚线，DSTO一般不重叠，也可加上较小的标记)
+    # 2. 绘制 DSTO 协议 (虚线 + 较小的错位散点)
     plt.plot(range(TOTAL_ZONES), time_series_fixed[h_str],
              label=f'DSTO (H={H})', color=colors[H], linestyle='--',
              linewidth=1.5, marker=markers[H], markersize=6,
              markevery=(mark_shift[H], MARKER_INTERVAL), alpha=0.8)
-
 
 # 严格按照规范设置标题和标签
 title_name = "节点流量分布不均条件下全网成功发送数据包总数仿真结果图"
@@ -96,7 +91,7 @@ plt.ylim(500, 3000)
 plt.grid(True, linestyle='--', alpha=0.7)
 
 # 使用两列图例，放置在右下角
-plt.legend(loc='lower right', ncol=2, framealpha=0.9)
+plt.legend(loc='lower right', ncol=2, framealpha=0.9, prop={'size': 12})
 plt.tight_layout()
 
 # 按照规范保存图片
@@ -116,13 +111,13 @@ delay_fixed = data["Fixed_TDMA"]["delay_ms"]
 # ----------------------------------------------------
 # 绘制：节点流量分布不均条件下全网时隙利用率仿真结果图
 # ----------------------------------------------------
-plt.figure(figsize=(8, 6))
+plt.figure(figsize=(8, 6), dpi=300)
 plt.plot(H_LIST, utilization_prop, marker='o', color='#D55E00', linewidth=1.5, markersize=9, label='本文方法')
 plt.plot(H_LIST, utilization_fixed, marker='s', color='#0072B2', linewidth=1.5, markersize=9, label='DSTO')
 title_name_2 = "节点流量分布不均条件下全网时隙利用率仿真结果图"
 plt.title(title_name_2, fontweight='bold', pad=15)
-plt.xlabel("网络流量异构度 H")
-plt.ylabel("全网时隙利用率")
+plt.xlabel("流量异构度 H (重载数据到达率 / 轻载数据到达率)")
+plt.ylabel("全网时隙利用率（大于1表示存在空间复用）")
 plt.grid(True, linestyle='--', alpha=0.7)
 plt.legend()
 plt.tight_layout()
@@ -134,12 +129,12 @@ print(f"✅ 成功生成并保存：{save_path_2}")
 # ----------------------------------------------------
 # 绘制：节点流量分布不均条件下重载节点平均端到端时延仿真结果图
 # ----------------------------------------------------
-plt.figure(figsize=(8, 6))
+plt.figure(figsize=(8, 6), dpi=300)
 plt.plot(H_LIST, delay_prop, marker='o', color='#009E73', linewidth=1.5, markersize=9, label='本文方法')
 plt.plot(H_LIST, delay_fixed, marker='^', color='#CC79A7', linewidth=1.5, markersize=9, label='DSTO')
 title_name_3 = "节点流量分布不均条件下重载节点平均端到端时延仿真结果图"
 plt.title(title_name_3, fontweight='bold', pad=15)
-plt.xlabel("网络流量异构度 H (重载速率 / 轻载速率)")
+plt.xlabel("流量异构度 H (重载数据到达率 / 轻载数据到达率)")
 plt.ylabel("重载节点平均端到端时延 (ms)")
 y_max = min(max(delay_fixed), 3000)
 plt.ylim(0, y_max * 1.15)
